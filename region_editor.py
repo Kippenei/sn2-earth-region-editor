@@ -2664,6 +2664,16 @@ let GEOM = null;
 let GRID = null;
 let GRID_W = 0, GRID_H = 0;
 let OFFSCREEN = null;
+let OFFSCREEN_CTX = null;
+let OFFSCREEN_IMG = null;
+let PROV_BBOX = null; // Int32Array(2048 * 4): [minX, minY, maxX, maxY] per pid
+let HOVER_CANVAS = null, HOVER_CTX = null, HOVER_CACHED_PID = null, HOVER_BOX = null;
+const MAX_PID = 2048;
+const R_LUT = new Uint8Array(MAX_PID);
+const G_LUT = new Uint8Array(MAX_PID);
+const B_LUT = new Uint8Array(MAX_PID);
+const REG_ID_LUT = new Int32Array(MAX_PID);
+const EMP_ID_LUT = new Int32Array(MAX_PID);
 let RASTER_DIRTY = true;
 
 let STATE = null;
@@ -2820,17 +2830,44 @@ function updateLegend() {
   }
 }
 
-function rebuildRaster() {
-  if (!GRID || !STATE) return;
-  if (!OFFSCREEN) {
+function computeProvBboxes() {
+  if (!GRID || !GRID_W || !GRID_H) { PROV_BBOX = null; return; }
+  PROV_BBOX = new Int32Array(MAX_PID * 4);
+  for (let p = 0; p < MAX_PID; p++) {
+    const o = p << 2;
+    PROV_BBOX[o] = GRID_W;
+    PROV_BBOX[o + 1] = GRID_H;
+    PROV_BBOX[o + 2] = -1;
+    PROV_BBOX[o + 3] = -1;
+  }
+  const W = GRID_W, H = GRID_H;
+  for (let y = 0; y < H; y++) {
+    const row = y * W;
+    for (let x = 0; x < W; x++) {
+      const pid = GRID[row + x];
+      if (pid === 0 || pid >= MAX_PID) continue;
+      const o = pid << 2;
+      if (x < PROV_BBOX[o]) PROV_BBOX[o] = x;
+      if (y < PROV_BBOX[o + 1]) PROV_BBOX[o + 1] = y;
+      if (x > PROV_BBOX[o + 2]) PROV_BBOX[o + 2] = x;
+      if (y > PROV_BBOX[o + 3]) PROV_BBOX[o + 3] = y;
+    }
+  }
+  HOVER_CACHED_PID = null;
+  HOVER_BOX = null;
+}
+
+function ensureOffscreen() {
+  if (!OFFSCREEN || OFFSCREEN.width !== GRID_W || OFFSCREEN.height !== GRID_H) {
     OFFSCREEN = document.createElement('canvas');
     OFFSCREEN.width = GRID_W;
     OFFSCREEN.height = GRID_H;
+    OFFSCREEN_CTX = OFFSCREEN.getContext('2d');
+    OFFSCREEN_IMG = OFFSCREEN_CTX.createImageData(GRID_W, GRID_H);
   }
-  const octx = OFFSCREEN.getContext('2d');
-  const img = octx.createImageData(GRID_W, GRID_H);
-  const data = img.data;
+}
 
+function updateRasterLUTs() {
   const p2r = STATE.provToReg;
   const regs = STATE.regions;
   const emps = STATE.empires;
@@ -2842,12 +2879,8 @@ function rebuildRaster() {
   }
   const maxLogPop = Math.log10(maxDens + 1);
 
-  const maxPid = 2048;
-  const rLUT = new Uint8Array(maxPid);
-  const gLUT = new Uint8Array(maxPid);
-  const bLUT = new Uint8Array(maxPid);
-  const regIdLUT = new Int32Array(maxPid).fill(-1);
-  const empIdLUT = new Int32Array(maxPid).fill(-1);
+  REG_ID_LUT.fill(-1);
+  EMP_ID_LUT.fill(-1);
 
   const regIdx = {}, empIdx = {};
   let nextR = 1, nextE = 1;
@@ -2856,7 +2889,7 @@ function rebuildRaster() {
 
   for (const pidStr in p2r) {
     const pid = parseInt(pidStr, 10);
-    if (!pid || pid >= maxPid) continue;
+    if (!pid || pid >= MAX_PID) continue;
     const rk = p2r[pidStr];
     const reg = regs[rk];
     if (!reg) continue;
@@ -2871,56 +2904,121 @@ function rebuildRaster() {
       r = Math.min(255, Math.round(r * 0.72 + 255 * 0.28));
       g = Math.min(255, Math.round(g * 0.72 + 255 * 0.28));
       b = Math.min(255, Math.round(b * 0.72 + 255 * 0.28));
-    } else if (pidStr === hoverProv) {
-      r = Math.min(255, Math.round(r * 0.82 + 255 * 0.18));
-      g = Math.min(255, Math.round(g * 0.82 + 255 * 0.18));
-      b = Math.min(255, Math.round(b * 0.82 + 255 * 0.18));
     }
-    rLUT[pid] = r; gLUT[pid] = g; bLUT[pid] = b;
-    regIdLUT[pid] = regIdx[rk] || -1;
-    empIdLUT[pid] = empIdx[reg.overlord] || -1;
+    R_LUT[pid] = r; G_LUT[pid] = g; B_LUT[pid] = b;
+    REG_ID_LUT[pid] = regIdx[rk] || -1;
+    EMP_ID_LUT[pid] = empIdx[reg.overlord] || -1;
   }
+}
 
-  const showProvBorders = cam.zoom >= 2.2 || colorMode === 'terrain' || paintMode;
+function rasterizeRect(x0, y0, x1, y1) {
+  if (!GRID || !OFFSCREEN_IMG) return;
   const W = GRID_W, H = GRID_H;
-  for (let y = 0; y < H; y++) {
+  const cx0 = Math.max(0, x0), cy0 = Math.max(0, y0);
+  const cx1 = Math.min(W - 1, x1), cy1 = Math.min(H - 1, y1);
+  if (cx0 > cx1 || cy0 > cy1) return;
+
+  const data = OFFSCREEN_IMG.data;
+  const showProvBorders = cam.zoom >= 2.2 || colorMode === 'terrain' || paintMode;
+  for (let y = cy0; y <= cy1; y++) {
     const row = y * W;
-    for (let x = 0; x < W; x++) {
+    for (let x = cx0; x <= cx1; x++) {
       const i = row + x;
       const o = i << 2;
       const pid = GRID[i];
-      if (pid === 0 || pid >= maxPid || regIdLUT[pid] < 0) {
+      if (pid === 0 || pid >= MAX_PID || REG_ID_LUT[pid] < 0) {
         data[o] = 12; data[o+1] = 29; data[o+2] = 48; data[o+3] = 255;
         continue;
       }
-      const rid = regIdLUT[pid];
-      const eid = empIdLUT[pid];
+      const rid = REG_ID_LUT[pid];
+      const eid = EMP_ID_LUT[pid];
       const pR = (x + 1 < W) ? GRID[i + 1] : 0;
       const pD = (y + 1 < H) ? GRID[i + W] : 0;
       const pL = (x > 0) ? GRID[i - 1] : 0;
       const pU = (y > 0) ? GRID[i - W] : 0;
 
       const isCoast = (pR === 0 || pD === 0 || pL === 0 || pU === 0);
-      const isCountry = !isCoast && ((pR < maxPid && empIdLUT[pR] !== eid) || (pD < maxPid && empIdLUT[pD] !== eid));
-      const isRegion = !isCoast && !isCountry && ((pR < maxPid && regIdLUT[pR] !== rid) || (pD < maxPid && regIdLUT[pD] !== rid));
+      const isCountry = !isCoast && ((pR < MAX_PID && EMP_ID_LUT[pR] !== eid) || (pD < MAX_PID && EMP_ID_LUT[pD] !== eid));
+      const isRegion = !isCoast && !isCountry && ((pR < MAX_PID && REG_ID_LUT[pR] !== rid) || (pD < MAX_PID && REG_ID_LUT[pD] !== rid));
       const isProv = showProvBorders && !isCoast && !isCountry && !isRegion && (pR !== pid || pD !== pid);
 
       if (isCoast || isCountry) {
         data[o] = 8; data[o+1] = 12; data[o+2] = 18; data[o+3] = 255;
       } else if (isRegion) {
-        data[o] = rLUT[pid] >> 1; data[o+1] = gLUT[pid] >> 1; data[o+2] = bLUT[pid] >> 1; data[o+3] = 255;
+        data[o] = R_LUT[pid] >> 1; data[o+1] = G_LUT[pid] >> 1; data[o+2] = B_LUT[pid] >> 1; data[o+3] = 255;
       } else if (isProv) {
-        data[o] = Math.round(rLUT[pid] * 0.78);
-        data[o+1] = Math.round(gLUT[pid] * 0.78);
-        data[o+2] = Math.round(bLUT[pid] * 0.78);
+        data[o] = Math.round(R_LUT[pid] * 0.78);
+        data[o+1] = Math.round(G_LUT[pid] * 0.78);
+        data[o+2] = Math.round(B_LUT[pid] * 0.78);
         data[o+3] = 255;
       } else {
-        data[o] = rLUT[pid]; data[o+1] = gLUT[pid]; data[o+2] = bLUT[pid]; data[o+3] = 255;
+        data[o] = R_LUT[pid]; data[o+1] = G_LUT[pid]; data[o+2] = B_LUT[pid]; data[o+3] = 255;
       }
     }
   }
-  octx.putImageData(img, 0, 0);
+  OFFSCREEN_CTX.putImageData(OFFSCREEN_IMG, 0, 0, cx0, cy0, cx1 - cx0 + 1, cy1 - cy0 + 1);
+}
+
+function rebuildRaster() {
+  if (!GRID || !STATE) return;
+  ensureOffscreen();
+  updateRasterLUTs();
+  rasterizeRect(0, 0, GRID_W - 1, GRID_H - 1);
   RASTER_DIRTY = false;
+}
+
+function updateProvinceDirtyRect(pidStr) {
+  if (!GRID || !PROV_BBOX || !OFFSCREEN_IMG || RASTER_DIRTY || colorMode === 'pop') {
+    RASTER_DIRTY = true;
+    return;
+  }
+  const pid = parseInt(pidStr, 10);
+  if (!pid || pid >= MAX_PID) { RASTER_DIRTY = true; return; }
+  const o = pid << 2;
+  const x0 = PROV_BBOX[o], y0 = PROV_BBOX[o + 1], x1 = PROV_BBOX[o + 2], y1 = PROV_BBOX[o + 3];
+  if (x1 < x0 || y1 < y0) return;
+  updateRasterLUTs();
+  rasterizeRect(x0 - 2, y0 - 2, x1 + 2, y1 + 2);
+}
+
+function drawHoverOverlay(dx, dy, s) {
+  if (!hoverProv || !GRID || !PROV_BBOX) return;
+  if (hoverProv !== HOVER_CACHED_PID) {
+    const pid = parseInt(hoverProv, 10);
+    HOVER_CACHED_PID = hoverProv;
+    HOVER_BOX = null;
+    if (!pid || pid >= MAX_PID) return;
+    const o = pid << 2;
+    const x0 = PROV_BBOX[o], y0 = PROV_BBOX[o + 1], x1 = PROV_BBOX[o + 2], y1 = PROV_BBOX[o + 3];
+    if (x1 < x0 || y1 < y0) return;
+    const bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+    if (!HOVER_CANVAS) {
+      HOVER_CANVAS = document.createElement('canvas');
+      HOVER_CTX = HOVER_CANVAS.getContext('2d');
+    }
+    if (HOVER_CANVAS.width < bw) HOVER_CANVAS.width = bw;
+    if (HOVER_CANVAS.height < bh) HOVER_CANVAS.height = bh;
+    const himg = HOVER_CTX.createImageData(bw, bh);
+    const hd = himg.data;
+    const W = GRID_W;
+    for (let y = y0; y <= y1; y++) {
+      const grow = y * W;
+      const hrow = (y - y0) * bw;
+      for (let x = x0; x <= x1; x++) {
+        if (GRID[grow + x] === pid) {
+          const ho = (hrow + (x - x0)) << 2;
+          hd[ho] = 255; hd[ho + 1] = 255; hd[ho + 2] = 255; hd[ho + 3] = 58;
+        }
+      }
+    }
+    HOVER_CTX.clearRect(0, 0, HOVER_CANVAS.width, HOVER_CANVAS.height);
+    HOVER_CTX.putImageData(himg, 0, 0);
+    HOVER_BOX = [x0, y0, bw, bh];
+  }
+  if (HOVER_BOX && HOVER_CANVAS) {
+    const [bx, by, bw, bh] = HOVER_BOX;
+    ctx.drawImage(HOVER_CANVAS, 0, 0, bw, bh, dx + bx * s, dy + by * s, bw * s, bh * s);
+  }
 }
 
 function drawSmartLabels(w, h) {
@@ -2997,6 +3095,7 @@ function draw() {
     const dy = h / 2 - cam.cy * s;
     ctx.imageSmoothingEnabled = cam.zoom < 1.8;
     ctx.drawImage(OFFSCREEN, dx, dy, GRID_W * s, GRID_H * s);
+    drawHoverOverlay(dx, dy, s);
   } else {
     const p2r = STATE.provToReg, regs = STATE.regions, emps = STATE.empires;
     let maxDens = 1;
@@ -3391,7 +3490,7 @@ async function paintProvince(pid) {
       province_ids: [pid], target_region_key: tgt, cross_border_confirmed: cross,
     });
     STATE = res.state;
-    RASTER_DIRTY = true;
+    updateProvinceDirtyRect(pid);
     renderRightPanel();
     draw();
   } catch (err) {
@@ -3458,7 +3557,7 @@ window.addEventListener('mousemove', e => {
   if (isBoxing && boxStart) { boxCur = { x, y }; draw(); return; }
   if (x >= 0 && y >= 0 && x <= rect.width && y <= rect.height && STATE) {
     const pid = hitTestProvince(x, y);
-    if (pid !== hoverProv) { hoverProv = pid; RASTER_DIRTY = true; draw(); }
+    if (pid !== hoverProv) { hoverProv = pid; if (!GRID) RASTER_DIRTY = true; draw(); }
     if (pid) {
       const rk = STATE.provToReg[pid], reg = STATE.regions[rk], emp = reg ? STATE.empires[reg.overlord] : null;
       const ter = STATE.provTerrain[pid] || '';
@@ -3762,6 +3861,7 @@ window.addEventListener('resize', resizeCanvas);
     GRID_W = parseInt(r.headers.get('X-Map-Width'), 10);
     GRID_H = parseInt(r.headers.get('X-Map-Height'), 10);
     GRID = new Uint16Array(await r.arrayBuffer());
+    computeProvBboxes();
     cam.cx = GRID_W / 2; cam.cy = GRID_H * 0.45; cam.zoom = 1.0;
   } else {
     cam.cx = 10; cam.cy = 24; cam.zoom = 1.0;
